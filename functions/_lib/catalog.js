@@ -273,6 +273,8 @@ function buildCatalog(raw) {
 
   const prepared = items.map((item, index) => {
     const actors = cleanActors(item.actors);
+    // Keep the original array reference.  The catalog builder stores unique
+    // genres, and duplicating every array here costs several MB per isolate.
     const genres = Array.isArray(item.genres) ? item.genres : [];
     const votesN = Number(item.votes) || 0;
     const scoreN = typeof item.score === 'number' ? item.score : 0;
@@ -549,7 +551,7 @@ function normalizeRecommend(raw) {
 }
 
 function actorKeyOf(name) {
-  return foldHan(normalizeActor(name)).toLowerCase();
+  return foldHan(normalizeActor(name));
 }
 
 function seededUnit(seed, code) {
@@ -565,7 +567,7 @@ function seededUnit(seed, code) {
   return (h >>> 0) / 4294967296;
 }
 
-function buildRecommendContext(catalog, rec) {
+function buildRecommendContext(catalog, rec, needProfile = true) {
   const favorites = new Map();
   const actorProfile = new Map();
   const actorSeedCounts = new Map();
@@ -595,15 +597,16 @@ function buildRecommendContext(catalog, rec) {
       const p = catalog.byCode.get(String(code).toUpperCase());
       if (!p) continue;
       seededCodes.add(p.code);
-      for (const name of p.actors) {
-        const key = actorKeyOf(name);
+      for (let i = 0; i < p.actors.length; i++) {
+        const name = p.actors[i];
+        const key = p.actorKeys ? p.actorKeys[i] : actorKeyOf(name);
         const current = actorSeedCounts.get(key);
         if (current) current.count++;
         else actorSeedCounts.set(key, { name, count: 1 });
         addProfileActor(name, 1);
       }
       if (p.maker) makerWeights.set(p.maker, (makerWeights.get(p.maker) || 0) + 1);
-      for (const g of new Set(p.genres)) {
+      for (const g of p.genres) {
         if (Object.prototype.hasOwnProperty.call(catalog.genres, g)) {
           genreWeights.set(g, (genreWeights.get(g) || 0) + 1);
         }
@@ -620,36 +623,47 @@ function buildRecommendContext(catalog, rec) {
     }
   }
   const hasSignals = favorites.size > 0 || seededCodes.size > 0 || preferredCount > 0;
-  const actorFreq = new Map();
-  for (const entry of catalog.actorTotals || []) {
-    if (Array.isArray(entry)) actorFreq.set(actorKeyOf(entry[0]), Number(entry[1]) || 0);
+  let profile = null;
+  if (needProfile) {
+    const actorFreq = new Map();
+    for (const entry of catalog.actorTotals || []) {
+      if (Array.isArray(entry)) actorFreq.set(actorKeyOf(entry[0]), Number(entry[1]) || 0);
+    }
+    const genreFreq = new Map();
+    for (const entry of catalog.genreTotals || []) {
+      if (Array.isArray(entry)) genreFreq.set(entry[0], Number(entry[1]) || 0);
+    }
+    const topActors = [...actorProfile.values()]
+      .sort(
+        (a, b) =>
+          b.weight - a.weight ||
+          (actorFreq.get(actorKeyOf(b.name)) || 0) - (actorFreq.get(actorKeyOf(a.name)) || 0) ||
+          a.name.localeCompare(b.name)
+      )
+      .slice(0, 5)
+      .map((x) => x.name);
+    const topGenres = [...genreWeights.entries()]
+      .sort(
+        (a, b) =>
+          b[1] - a[1] ||
+          (genreFreq.get(b[0]) || 0) - (genreFreq.get(a[0]) || 0) ||
+          String(a[0]).localeCompare(String(b[0]))
+      )
+      .slice(0, 5)
+      .map((x) => x[0]);
+    const topMakers = [...makerWeights.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 3)
+      .map((x) => x[0]);
+    profile = {
+      topGenres,
+      topActors,
+      topMakers,
+      // Favorites contribute weight 2 each; seed works and preferred genres
+      // contribute one visible seed each (matches the reference profile).
+      seedCount: favorites.size * 2 + seededCodes.size + preferredCount,
+    };
   }
-  const genreFreq = new Map();
-  for (const entry of catalog.genreTotals || []) {
-    if (Array.isArray(entry)) genreFreq.set(entry[0], Number(entry[1]) || 0);
-  }
-  const topActors = [...actorProfile.values()]
-    .sort(
-      (a, b) =>
-        b.weight - a.weight ||
-        (actorFreq.get(actorKeyOf(b.name)) || 0) - (actorFreq.get(actorKeyOf(a.name)) || 0) ||
-        a.name.localeCompare(b.name)
-    )
-    .slice(0, 5)
-    .map((x) => x.name);
-  const topGenres = [...genreWeights.entries()]
-    .sort(
-      (a, b) =>
-        b[1] - a[1] ||
-        (genreFreq.get(b[0]) || 0) - (genreFreq.get(a[0]) || 0) ||
-        String(a[0]).localeCompare(String(b[0]))
-    )
-    .slice(0, 5)
-    .map((x) => x[0]);
-  const topMakers = [...makerWeights.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .slice(0, 3)
-    .map((x) => x[0]);
   return {
     favorites,
     actorSeedCounts,
@@ -657,55 +671,85 @@ function buildRecommendContext(catalog, rec) {
     genreWeights,
     hasSignals,
     seed: rec ? rec.seed || '' : '',
-    profile: {
-      topGenres,
-      topActors,
-      topMakers,
-      // Favorites contribute weight 2 each; seed works and preferred genres
-      // contribute one visible seed each (matches the reference profile).
-      seedCount: favorites.size * 2 + seededCodes.size + preferredCount,
-    },
+    profile,
   };
 }
 
-function recommendationFor(p, ctx) {
-  const favHits = [];
-  for (const name of p.actors) {
-    if (ctx.favorites.has(actorKeyOf(name))) favHits.push(name);
-  }
-  let actorBest = null;
+function recommendationScore(p, ctx) {
+  let favored = false;
   let actorScore = 0;
-  for (const name of p.actors) {
-    const hit = ctx.actorSeedCounts.get(actorKeyOf(name));
-    if (!hit) continue;
-    actorScore += hit.count * 2.2;
-    if (!actorBest || hit.count > actorBest.count) actorBest = { name, count: hit.count };
+  const keys = p.actorKeys || [];
+  for (let i = 0; i < p.actors.length; i++) {
+    const key = keys[i] || actorKeyOf(p.actors[i]);
+    if (ctx.favorites.has(key)) favored = true;
+    const hit = ctx.actorSeedCounts.get(key);
+    if (hit) actorScore += hit.count * 2.2;
+  }
+  let genreScore = 0;
+  if (ctx.genreWeights.size) {
+    for (const g of p.genres) {
+      const w = ctx.genreWeights.get(g) || 0;
+      if (w > 0) genreScore += w * 0.35;
+    }
+  }
+  const makerCount = ctx.makerWeights.get(p.maker) || 0;
+  return (favored ? 12 : 0) + actorScore + makerCount * 1.1 + genreScore + seededUnit(ctx.seed, p.code) * 4;
+}
+
+function recommendationReasons(p, ctx) {
+  let favoredName = '';
+  let actorBest = null;
+  const keys = p.actorKeys || [];
+  for (let i = 0; i < p.actors.length; i++) {
+    const name = p.actors[i];
+    const key = keys[i] || actorKeyOf(name);
+    if (!favoredName && ctx.favorites.has(key)) favoredName = name;
+    const hit = ctx.actorSeedCounts.get(key);
+    if (hit && (!actorBest || hit.count > actorBest.count)) actorBest = { name, count: hit.count };
   }
   const makerCount = ctx.makerWeights.get(p.maker) || 0;
   const genreHits = [];
-  let genreScore = 0;
-  for (const g of new Set(p.genres)) {
-    const w = ctx.genreWeights.get(g) || 0;
-    if (w > 0) {
-      genreScore += w * 0.35;
-      genreHits.push({ key: g, weight: w });
+  if (ctx.genreWeights.size) {
+    for (const g of p.genres) {
+      const w = ctx.genreWeights.get(g) || 0;
+      if (w > 0) genreHits.push({ key: g, weight: w });
     }
   }
   genreHits.sort((a, b) => b.weight - a.weight || a.key.localeCompare(b.key));
-  const score =
-    (favHits.length ? 12 : 0) +
-    actorScore +
-    makerCount * 1.1 +
-    genreScore +
-    seededUnit(ctx.seed, p.code) * 4;
   const reasons = [];
-  if (favHits.length) reasons.push({ kind: 'fav_actor', value: favHits[0] });
+  if (favoredName) reasons.push({ kind: 'fav_actor', value: favoredName });
   else if (actorBest) reasons.push({ kind: 'actor', value: actorBest.name });
   if (makerCount > 0 && p.maker) reasons.push({ kind: 'maker', value: p.maker });
   if (genreHits.length) reasons.push({ kind: 'genre', keys: genreHits.slice(0, 2).map((x) => x.key) });
   const out = reasons.slice(0, 2);
   if (!out.length) out.push({ kind: ctx.hasSignals ? 'explore' : 'cold' });
-  return { score, reasons: out };
+  return out;
+}
+
+function similarReasonsFor(p, info) {
+  const sharedGenres = p.genres.filter((g) => info.genreSet.has(g));
+  let sharedActor = false;
+  const keys = p.actorKeys || [];
+  for (let i = 0; i < p.actors.length; i++) {
+    if (info.actorSet.has(keys[i] || actorKeyOf(p.actors[i]))) {
+      sharedActor = true;
+      break;
+    }
+  }
+  const sameMaker = !!info.maker && p.maker === info.maker;
+  const dims = [];
+  if (sharedGenres.length) dims.push('genre');
+  if (sharedActor) dims.push('actor');
+  if (sameMaker) dims.push('maker');
+  const reasons = [{ kind: 'similar', dims }];
+  if (sharedGenres.length) {
+    const genreKeys = sharedGenres
+      .slice()
+      .sort((a, b) => (info.genreOrder.get(b) || 0) - (info.genreOrder.get(a) || 0) || a.localeCompare(b))
+      .slice(0, 2);
+    reasons.push({ kind: 'genre', keys: genreKeys });
+  }
+  return reasons;
 }
 
 function validateBatchParams(p) {
@@ -1067,47 +1111,46 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
   // ordinary query filter.  The response still carries the normal facets and
   // item shape unless a fast responseMode (page/similar) was requested.
   let trendMap = null;
-  let recommendReasons = null;
   let recommendProfile = null;
   let hiddenCount = 0;
   let recommendRanked = false;
   let recommendContext = null;
+  let similarInfo = null;
   const randomSeed = q.randomSeed || '';
-  if (!randomSeed && q.recommend && (q.recommend.includeProfile || q.sort.field === 'recommend' || q.recommend.similarTo)) {
-    recommendContext = buildRecommendContext(catalog, q.recommend);
+  if (!randomSeed && q.recommend && (q.recommend.includeProfile || q.sort.field === 'recommend')) {
+    recommendContext = buildRecommendContext(catalog, q.recommend, !!q.recommend.includeProfile);
     if (q.recommend.includeProfile) recommendProfile = recommendContext.profile;
   }
 
   if (!randomSeed && q.recommend && q.recommend.similarTo) {
-    recommendReasons = new Map();
     const target = catalog.byCode.get(q.recommend.similarTo.toUpperCase());
     if (target) {
       const genreOrder = new Map((catalog.genreTotals || []).map((e) => [e[0], Number(e[1]) || 0]));
       const targetGenres = new Set(
         target.genres.filter((g) => Object.prototype.hasOwnProperty.call(catalog.genres, g))
       );
-      const targetActors = new Set(target.actors.map((a) => actorKeyOf(a)));
+      const targetActors = new Set(target.actorKeys || target.actors.map((a) => actorKeyOf(a)));
       const targetMaker = target.maker || '';
+      similarInfo = { genreSet: targetGenres, actorSet: targetActors, maker: targetMaker, genreOrder };
       const next = [];
       for (const p of matched) {
         if (p.code === target.code) continue;
-        const sharedGenres = p.genres.filter((g) => targetGenres.has(g));
-        const sharedActors = p.actors.filter((a) => targetActors.has(actorKeyOf(a)));
-        const sameMaker = !!targetMaker && p.maker === targetMaker;
-        const dims = [];
-        if (sharedGenres.length) dims.push('genre');
-        if (sharedActors.length) dims.push('actor');
-        if (sameMaker) dims.push('maker');
-        if (!dims.length) continue;
-        const reasons = [{ kind: 'similar', dims }];
-        if (sharedGenres.length) {
-          const keys = sharedGenres
-            .slice()
-            .sort((a, b) => (genreOrder.get(b) || 0) - (genreOrder.get(a) || 0) || a.localeCompare(b))
-            .slice(0, 2);
-          reasons.push({ kind: 'genre', keys });
+        let sharedGenre = false;
+        for (const g of p.genres) {
+          if (targetGenres.has(g)) {
+            sharedGenre = true;
+            break;
+          }
         }
-        recommendReasons.set(p.code, reasons);
+        let sharedActor = false;
+        for (const a of p.actorKeys || []) {
+          if (targetActors.has(a)) {
+            sharedActor = true;
+            break;
+          }
+        }
+        const sameMaker = !!targetMaker && p.maker === targetMaker;
+        if (!sharedGenre && !sharedActor && !sameMaker) continue;
         next.push(p);
       }
       matched = next;
@@ -1116,7 +1159,6 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
     }
   } else if (!randomSeed && q.sort.field === 'recommend') {
     recommendRanked = true;
-    recommendReasons = new Map();
     const rec = q.recommend || normalizeRecommend(null);
     const wantSet = new Set((rec ? rec.wantCodes : []).map((c) => c.toUpperCase()));
     const addSet = new Set((rec ? rec.addedCodes : []).map((c) => c.toUpperCase()));
@@ -1124,7 +1166,8 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
     const dislikedGenres = new Set(rec ? rec.dislikedGenres : []);
     const dislikedActors = new Set((rec ? rec.dislikedActors : []).map((a) => actorKeyOf(a)));
     const includeWanted = !!(rec && rec.includeWanted);
-    const ctx = recommendContext || buildRecommendContext(catalog, rec);
+    const ctx = recommendContext || buildRecommendContext(catalog, rec, !!(rec && rec.includeProfile));
+    if (!recommendContext) recommendContext = ctx;
     const ranked = [];
     for (const p of matched) {
       const code = p.code.toUpperCase();
@@ -1135,10 +1178,8 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
       }
       if (dismissed.has(code)) continue;
       if (p.genres.some((g) => dislikedGenres.has(g))) continue;
-      if (p.actors.some((a) => dislikedActors.has(actorKeyOf(a)))) continue;
-      const scored = recommendationFor(p, ctx);
-      recommendReasons.set(p.code, scored.reasons);
-      ranked.push({ p, score: scored.score });
+      if ((p.actorKeys || []).some((k) => dislikedActors.has(k))) continue;
+      ranked.push({ p, score: recommendationScore(p, ctx) });
     }
     const sign = q.sort.dir === 'asc' ? 1 : -1;
     ranked.sort((a, b) => sign * (a.score - b.score) || a.p.index - b.p.index);
@@ -1148,11 +1189,13 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
   if (randomSeed) {
     // “换一批”: a non-empty seed defines a deterministic shuffled order and
     // takes precedence over the selected sort, recommendation and trend modes.
-    matched.sort(
-      (a, b) =>
-        seededUnit(randomSeed, a.code) - seededUnit(randomSeed, b.code) ||
-        a.index - b.index
-    );
+    const keyed = new Array(matched.length);
+    for (let i = 0; i < matched.length; i++) {
+      const p = matched[i];
+      keyed[i] = { p, key: seededUnit(randomSeed, p.code) };
+    }
+    keyed.sort((a, b) => a.key - b.key || a.p.index - b.p.index);
+    matched = keyed.map((x) => x.p);
   } else if (!recommendRanked) {
     if (q.sort.field === 'trending') {
       trendMap = new Map();
@@ -1186,6 +1229,16 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
     if (locateIndex >= 0) pageOffset = Math.floor(locateIndex / q.limit) * q.limit;
   }
   const page = opts.batch ? matched : matched.slice(pageOffset, pageOffset + q.limit);
+  let pageReasons = null;
+  if (recommendRanked || similarInfo) {
+    pageReasons = new Map();
+    for (const p of page) {
+      const reasons = recommendRanked
+        ? recommendationReasons(p, recommendContext)
+        : similarReasonsFor(p, similarInfo);
+      if (reasons) pageReasons.set(p.code, reasons);
+    }
+  }
 
   // Personalised filters: counts reflect matched set.
   const statusCounts = { all: total, ok: 0, pending: 0 };
@@ -1206,11 +1259,11 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
     }
     if (p.type) typeCountsMap.set(p.type, (typeCountsMap.get(p.type) || 0) + 1);
     const countActors = p.actors.length ? p.actors : [UNKNOWN_ACTOR];
-    for (const actor of new Set(countActors)) {
+    for (const actor of countActors) {
       if (catalog.actorNames && !catalog.actorNames.has(actor)) continue;
       actorCountsMap.set(actor, (actorCountsMap.get(actor) || 0) + 1);
     }
-    for (const genre of new Set(p.genres)) {
+    for (const genre of p.genres) {
       if (!Object.prototype.hasOwnProperty.call(catalog.genres, genre)) continue;
       genreCountsMap.set(genre, (genreCountsMap.get(genre) || 0) + 1);
     }
@@ -1242,8 +1295,8 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
         const trend = trendMap.get(p);
         if (trend) item.trend = { ...trend };
       }
-      if (recommendReasons) {
-        const reasons = recommendReasons.get(p.code);
+      if (pageReasons) {
+        const reasons = pageReasons.get(p.code);
         if (reasons) item.recommendReason = reasons;
       }
       return item;
