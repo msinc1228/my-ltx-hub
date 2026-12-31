@@ -543,10 +543,28 @@ function dateOnlyParam(value) {
   return value;
 }
 
+function seededUnit(seed, code) {
+  const s = `${seed || ''}|${code || ''}`;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  h ^= h >>> 13;
+  h = Math.imul(h, 0x5bd1e995) >>> 0;
+  h ^= h >>> 15;
+  return (h >>> 0) / 4294967296;
+}
+
 function normalizeParams(input, defaults) {
   const p = input && typeof input === 'object' ? input : {};
   const has = (key) => Object.prototype.hasOwnProperty.call(p, key);
   if (has('responseMode') && p.responseMode !== 'full') throw invalidQueryError();
+  let randomSeed = '';
+  if (has('randomSeed') && p.randomSeed !== undefined && p.randomSeed !== null) {
+    if (typeof p.randomSeed !== 'string' || p.randomSeed.length > 256) throw invalidQueryError();
+    randomSeed = p.randomSeed.trim();
+  }
 
   let genres = [];
   if (has('genres') && p.genres !== undefined) {
@@ -675,6 +693,7 @@ function normalizeParams(input, defaults) {
     hideCodes: hideCodesRaw,
     hideActors,
     hideActorKeys: hideActors.map((a) => foldHan(a)),
+    randomSeed,
     sort: {
       field,
       dir,
@@ -808,7 +827,14 @@ export function queryCatalog(catalog, rawParams, opts = {}) {
 
   // `recommend.similarTo` — basic related works fallback.
   let trendMap = null;
-  if (q.recommend && q.recommend.similarTo) {
+  let randomKeys = null;
+  if (q.randomSeed) {
+    // "换一批": a non-empty seed defines a deterministic shuffled order and
+    // overrides the selected sort, recommendation, and trending modes.
+    randomKeys = new Map();
+    for (const p of matched) randomKeys.set(p, seededUnit(q.randomSeed, p.code));
+    matched = matched.slice().sort((a, b) => randomKeys.get(a) - randomKeys.get(b) || a.index - b.index);
+  } else if (q.recommend && q.recommend.similarTo) {
     const target = catalog.byCode.get(String(q.recommend.similarTo).toUpperCase());
     if (target) {
       const actorSet = new Set(target.actors);
